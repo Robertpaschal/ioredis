@@ -146,8 +146,8 @@ class Redis<ReplyMapping extends ReplyMappingMode = "legacy">
   private dataHandler: DataHandler | undefined;
   private maintenanceManager: MaintenanceManager | null = null;
   private isMaintHandoffCandidate = false;
-  // Set when a Smart Client Handoff replaces the connection while a WATCH is
-  // active on it. The server-side watch set dies with the old connection, so
+  // Set when the connection is lost, or replaced by a Smart Client Handoff,
+  // while a WATCH is active on it. The server-side watch set dies with it, so
   // the next MULTI/EXEC must abort with WatchError instead of executing
   // unguarded. Cleared when a transaction is rejected or when UNWATCH, EXEC,
   // DISCARD, or RESET resets the watch state.
@@ -605,11 +605,11 @@ class Redis<ReplyMapping extends ReplyMappingMode = "legacy">
       return command.promise;
     }
 
-    // A Smart Client Handoff replaced the connection while a WATCH was
-    // active, so the server-side watch set is gone. Reject the transaction
-    // before anything is written — a MULTI batch is rejected as a whole so
-    // the server never sees a partial transaction — and scrub the watch
-    // state so a retried transaction starts fresh.
+    // The connection was lost or replaced while a WATCH was active, so the
+    // server-side watch set is gone. Reject the transaction before anything
+    // is written — a MULTI batch is rejected as a whole so the server never
+    // sees a partial transaction — and scrub the watch state so a retried
+    // transaction starts fresh.
     if (this.staleWatch && this.isStaleWatchTransaction(command, stream)) {
       if (!stream || command.name.toLowerCase() === "exec") {
         this.scrubStaleWatch();
@@ -803,7 +803,7 @@ class Redis<ReplyMapping extends ReplyMappingMode = "legacy">
 
   /**
    * Whether this command belongs to a MULTI/EXEC transaction that must abort
-   * because its WATCH was invalidated by a connection handoff. A pipelined
+   * because its WATCH was lost with the previous connection. A pipelined
    * batch that wraps MULTI is matched command-by-command so the whole batch
    * is rejected uniformly and nothing reaches the wire; standalone MULTI and
    * EXEC cover the `multi({ pipeline: false })` flow.
@@ -831,7 +831,8 @@ class Redis<ReplyMapping extends ReplyMappingMode = "legacy">
 
   /**
    * Mirrors the server-side watch state of the connection a written command
-   * leaves behind, so a handoff can tell whether it invalidates a WATCH.
+   * leaves behind, so a handoff or a reconnect can tell whether it
+   * invalidates a WATCH.
    */
   private trackWatchState(command: Command): void {
     if (!this.condition) {
@@ -844,7 +845,13 @@ class Redis<ReplyMapping extends ReplyMappingMode = "legacy">
         // establishes a watch; any other WATCH does — including one issued
         // before MULTI or after an inline EXEC within a pipeline batch.
         if (!command.inTransaction) {
-          this.condition.watching = true;
+          const watching = this.condition.watching || { confirmed: false };
+          this.condition.watching = watching;
+          const resolve = command.resolve;
+          command.resolve = (result) => {
+            watching.confirmed = true;
+            resolve(result);
+          };
         }
         break;
       case "unwatch":
@@ -852,7 +859,7 @@ class Redis<ReplyMapping extends ReplyMappingMode = "legacy">
       case "discard":
       case "reset":
         // Each of these clears the server-side watch set, which also
-        // resolves a watch invalidated by a handoff.
+        // resolves a watch invalidated by a handoff or a reconnect.
         this.condition.watching = false;
         this.staleWatch = false;
         break;

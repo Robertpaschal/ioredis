@@ -378,6 +378,14 @@ export function closeHandler(self) {
       self.socketTimeoutTimer = undefined;
     }
 
+    // The server forgets the watched keys with the connection, so the next
+    // transaction must abort. A WATCH that was never answered is left out: it
+    // is either resent on the new connection or rejected to the caller.
+    if (self.condition?.watching && self.condition.watching.confirmed) {
+      debug("the closed connection had an active WATCH");
+      self.staleWatch = true;
+    }
+
     if (self.commandQueue.length) {
       abortIncompletePipelines(self.commandQueue);
     }

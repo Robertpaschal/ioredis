@@ -628,7 +628,7 @@ describe("transport adoption", () => {
       redis.disconnect();
     });
 
-    it("leaves a WATCH alone when the connection drops outside maintenance", async () => {
+    it("invalidates a WATCH when the connection drops outside maintenance", async () => {
       const a = createRecordingServer(PORT_A, "A");
 
       const redis = new Redis({ port: PORT_A, retryStrategy: () => 10 });
@@ -636,13 +636,19 @@ describe("transport adoption", () => {
       await ready(redis);
 
       await redis.watch("key");
-      // No maintenance window is open: the reconnect keeps today's behavior
-      // (deferred scope) and the transaction is not intercepted.
       a.sockets[a.sockets.length - 1].destroy();
       await ready(redis);
 
-      const result = await redis.multi().set("key", "value").exec();
-      expect(result).to.eql([[null, "OK"]]);
+      const err = await redis
+        .multi()
+        .set("key", "value")
+        .exec()
+        .then(
+          () => null,
+          (e: Error) => e
+        );
+      expect(err).to.be.instanceOf(WatchError);
+      expect(a.received("exec")).to.eql(false);
       redis.disconnect();
     });
 
